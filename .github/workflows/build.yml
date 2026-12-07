@@ -1,4 +1,5 @@
-# 7 December - Testing App
+
+# 7 December - Kivy Video Testing App
 
 name: Build Testing App APK
 
@@ -34,13 +35,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install system dependencies for ffpyplayer
+      - name: Install system dependencies
         run: |
+          set -euo pipefail
+
           sudo apt-get update
+
           sudo apt-get install -y \
-            build-essential git zip unzip openjdk-17-jdk python3-pip \
+            build-essential git zip unzip python3-pip \
             autoconf automake libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev libtinfo5 cmake \
+            libncurses-dev libtinfo6 cmake \
             libffi-dev libssl-dev ffmpeg \
             libavcodec-dev libavformat-dev libavutil-dev \
             libswscale-dev libswresample-dev \
@@ -52,7 +56,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install --upgrade buildozer cython virtualenv gdown
 
-      - name: Download the app files from Google Drive
+      - name: Download app files from Google Drive
         run: |
           set -euo pipefail
 
@@ -62,7 +66,7 @@ jobs:
 
           find drive_files -maxdepth 3 -type f | head -n 100
 
-      - name: Find the project folder
+      - name: Find project folder
         id: project
         run: |
           set -euo pipefail
@@ -70,7 +74,7 @@ jobs:
           SPEC=$(find drive_files -name buildozer.spec -print -quit)
 
           if [ -z "$SPEC" ]; then
-            echo "ERROR: buildozer.spec was not found in Google Drive." >&2
+            echo "ERROR: buildozer.spec not found."
             exit 1
           fi
 
@@ -81,13 +85,146 @@ jobs:
 
           echo "Project folder: $APP_DIR"
 
-      - name: Cache Android SDK/NDK
+      - name: Prepare compatible FFmpeg and ffpyplayer recipes
+        working-directory: ${{ steps.project.outputs.app_dir }}
+        run: |
+          set -euo pipefail
+
+          P4A_TMP="$RUNNER_TEMP/p4a-recipes"
+          LOCAL="$PWD/p4a-local-recipes"
+
+          rm -rf "$P4A_TMP" "$LOCAL"
+          mkdir -p "$LOCAL"
+
+          git init "$P4A_TMP"
+          git -C "$P4A_TMP" remote add origin \
+            https://github.com/kivy/python-for-android.git
+
+          # FFmpeg 6.1.2 recipe from before the FFmpeg 8 update.
+          git -C "$P4A_TMP" fetch --depth=1 origin \
+            6494ac165606a24239eb34865280097c93e70aa9
+
+          git -C "$P4A_TMP" checkout --detach FETCH_HEAD
+
+          cp -a \
+            "$P4A_TMP/pythonforandroid/recipes/ffmpeg" \
+            "$LOCAL/"
+
+          # Get the current ffpyplayer recipe.
+          git -C "$P4A_TMP" fetch --depth=1 origin develop
+          git -C "$P4A_TMP" checkout --detach FETCH_HEAD
+
+          cp -a \
+            "$P4A_TMP/pythonforandroid/recipes/ffpyplayer" \
+            "$LOCAL/"
+
+          # Use ffpyplayer 4.5.4.
+          python - <<'PY'
+          from pathlib import Path
+
+          recipe = Path("p4a-local-recipes/ffpyplayer/__init__.py")
+          source = recipe.read_text()
+
+          old = "version = 'v4.5.1'"
+          new = "version = 'v4.5.4'"
+
+          if old not in source:
+              raise SystemExit(
+                  "Expected ffpyplayer v4.5.1 recipe was not found."
+              )
+
+          recipe.write_text(source.replace(old, new, 1))
+          PY
+
+          grep -n "version" "$LOCAL/ffmpeg/__init__.py"
+          grep -n "version" "$LOCAL/ffpyplayer/__init__.py"
+
+      - name: Configure Buildozer
+        working-directory: ${{ steps.project.outputs.app_dir }}
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("buildozer.spec")
+          lines = path.read_text().splitlines()
+
+          app_start = None
+          app_end = len(lines)
+
+          for i, line in enumerate(lines):
+              if re.match(r"^\s*\[app\]\s*$", line):
+                  app_start = i
+                  continue
+
+              if app_start is not None and re.match(r"^\s*\[.+\]\s*$", line):
+                  app_end = i
+                  break
+
+          if app_start is None:
+              raise SystemExit("[app] section not found.")
+
+          section = lines[app_start + 1:app_end]
+
+          def set_value(key, value):
+              pattern = re.compile(
+                  r"^\s*#?\s*" + re.escape(key) + r"\s*="
+              )
+
+              for i, line in enumerate(section):
+                  if pattern.match(line):
+                      section[i] = f"{key} = {value}"
+                      return
+
+              section.append(f"{key} = {value}")
+
+          # Ensure FFmpeg is built before ffpyplayer.
+          for i, line in enumerate(section):
+              if re.match(r"^\s*requirements\s*=", line):
+                  raw = line.split("=", 1)[1]
+                  items = [x.strip() for x in raw.split(",") if x.strip()]
+
+                  items = [
+                      x for x in items
+                      if x.lower() not in ("ffmpeg", "ffpyplayer")
+                  ]
+
+                  items.extend(["ffmpeg", "ffpyplayer"])
+                  section[i] = "requirements = " + ",".join(items)
+                  break
+          else:
+              section.append(
+                  "requirements = python3,kivy,ffmpeg,ffpyplayer"
+              )
+
+          set_value("p4a.branch", "develop")
+          set_value("p4a.local_recipes", "p4a-local-recipes")
+
+          lines = (
+              lines[:app_start + 1]
+              + section
+              + lines[app_end:]
+          )
+
+          path.write_text("\n".join(lines) + "\n")
+
+          print("Updated Buildozer configuration:")
+          for line in section:
+              if any(k in line for k in (
+                  "requirements", "p4a.branch", "p4a.local_recipes"
+              )):
+                  print(line)
+          PY
+
+      - name: Cache Android SDK and NDK
         uses: actions/cache@v4
         with:
           path: |
             ~/.buildozer
             ~/.android
-          key: buildozer-${{ runner.os }}-testing-v1
+          key: buildozer-${{ runner.os }}-testing-ffmpeg612-v2
 
       - name: Build Testing App APK
         working-directory: ${{ steps.project.outputs.app_dir }}
@@ -98,7 +235,7 @@ jobs:
 
           ls -lah bin/*.apk
 
-      - name: Copy the APK
+      - name: Copy APK
         run: |
           set -euo pipefail
 
@@ -132,3 +269,4 @@ jobs:
           path: apk/*.apk
           if-no-files-found: error
           retention-days: 30
+          
